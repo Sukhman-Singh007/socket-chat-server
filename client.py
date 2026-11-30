@@ -24,14 +24,23 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 65432
 
 
-def _receive_loop(reader):
+def _receive_loop(reader, goodbye_event):
     """Print every line the server sends, until it disconnects."""
     try:
         for line in reader:
-            print(line.rstrip("\n"))
+            line = line.rstrip("\n")
+            print(line)
+            if line == "Goodbye!":
+                # The server's reply to /quit — tell the main thread
+                # it arrived, so it can close the socket now.
+                goodbye_event.set()
     except OSError:
         pass
     print("\nDisconnected from server.")
+    # Flush: os._exit() below skips the normal interpreter shutdown,
+    # so output still in the buffer (e.g. "Goodbye!" when stdout is
+    # a pipe) would otherwise never reach the screen.
+    sys.stdout.flush()
     # The main thread may be blocked waiting for input(), so exit
     # the whole process here instead of waiting for it.
     os._exit(0)
@@ -80,7 +89,10 @@ def main():
         else:
             print(line)
 
-    threading.Thread(target=_receive_loop, args=(reader,), daemon=True).start()
+    goodbye_event = threading.Event()
+    threading.Thread(
+        target=_receive_loop, args=(reader, goodbye_event), daemon=True
+    ).start()
 
     try:
         while True:
@@ -89,6 +101,11 @@ def main():
                 continue
             sock.sendall((text + "\n").encode("utf-8"))
             if text.strip().lower() == "/quit":
+                # Wait for the server's "Goodbye!" before closing
+                # the socket — closing immediately used to drop the
+                # reply, so the user never saw it. If the server
+                # never answers, give up after 2 seconds and leave.
+                goodbye_event.wait(timeout=2.0)
                 break
     except (KeyboardInterrupt, EOFError):
         try:

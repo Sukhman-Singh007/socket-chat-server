@@ -7,7 +7,10 @@ to it over real TCP sockets — no mocks of the networking. Run:
     python -m unittest test_chat -v
 """
 
+import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -396,6 +399,22 @@ class ChatServerTestCase(unittest.TestCase):
         alice.drain()
         alice.send("/dance")
         alice.expect("Unknown command: /dance")
+
+    def test_client_shows_goodbye_on_quit(self):
+        # Typing /quit in the real client used to close the socket
+        # the moment the command was sent, so the server's
+        # "Goodbye!" reply never reached the screen (0/5 runs showed
+        # it). The client now waits for that reply before closing.
+        client_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "client.py"
+        )
+        proc = subprocess.run(
+            [sys.executable, client_path, "--port", str(self.port)],
+            input="alice\n/quit\n",
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Goodbye!", proc.stdout)
 
     def test_empty_username_rejected(self):
         client = TestClient(self.port)
