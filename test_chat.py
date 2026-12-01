@@ -467,6 +467,98 @@ class ChatServerTestCase(unittest.TestCase):
         for t in threads:
             t.join(timeout=10)
 
+    def test_slow_reader_does_not_freeze_other_clients(self):
+        # A client that stops reading used to freeze the whole room:
+        # the sender's handler thread blocked in sendall() on the
+        # slow socket (holding the send lock), so nobody else's
+        # messages got through. Sends now go through a writer thread
+        # per client, so the slow client is dropped once its queue
+        # fills and everyone else keeps chatting.
+        slow = TestClient(self.port)
+        slow.login("slow")
+        self.clients.append(slow)
+        # slow never reads again after logging in.
+        alice = self.connect("alice")
+        bob = self.connect("bob")
+        alice.drain()
+        bob.drain()
+
+        # Reader threads for alice and bob: they keep draining their
+        # own share of the flood in large chunks, so they keep up
+        # with it and only slow's socket fills up. (Reading with the
+        # 4 KB chunks of TestClient.readline is too slow here: the
+        # flood outruns it and the readers would be dropped as slow
+        # clients themselves.)
+        alice_data = bytearray()
+        bob_data = bytearray()
+        stop_reading = threading.Event()
+
+        def drain_into(client, sink):
+            client.sock.settimeout(0.5)
+            try:
+                while not stop_reading.is_set():
+                    try:
+                        chunk = client.sock.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        return
+                    sink.extend(chunk)
+            except OSError:
+                return
+            finally:
+                client.sock.settimeout(2.0)
+
+        readers = [
+            threading.Thread(
+                target=drain_into, args=(alice, alice_data), daemon=True
+            ),
+            threading.Thread(
+                target=drain_into, args=(bob, bob_data), daemon=True
+            ),
+        ]
+        for t in readers:
+            t.start()
+        try:
+            # 400 x 32 KB is far more than slow's socket buffers can
+            # hold, so on the old code the sender's handler thread
+            # blocked in sendall() part-way through the flood.
+            flood = "X" * (32 * 1024)
+            for _ in range(400):
+                try:
+                    alice.send(flood)
+                except (socket.timeout, OSError):
+                    break
+            # Alice can still chat, and bob still receives her, even
+            # while slow's socket is full and slow is being dropped.
+            try:
+                alice.send("still here")
+            except (socket.timeout, OSError):
+                pass
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if b"alice: still here" in bob_data:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(
+                b"alice: still here" in bob_data,
+                "bob never received alice's message after the flood",
+            )
+            # The slow reader was dropped from the server.
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                with self.server._lock:
+                    gone = "slow" not in self.server._clients
+                if gone:
+                    break
+                time.sleep(0.05)
+            with self.server._lock:
+                self.assertNotIn("slow", self.server._clients)
+        finally:
+            stop_reading.set()
+            for t in readers:
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

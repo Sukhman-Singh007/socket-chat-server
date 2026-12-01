@@ -16,8 +16,10 @@ line per message:
 
 Rooms are created on demand with /join. Room names are
 case-insensitive: "/join Python" and "/join python" are the same room.
-Private messages go with /msg <user> <text>. One thread handles each connected client; all
-shared state (who is in which room) is guarded by a single lock.
+Private messages go with /msg <user> <text>. One thread reads each
+connected client and a second thread writes to it, so a client that
+stops reading can block only its own writer thread; all shared state
+(who is in which room) is guarded by a single lock.
 
 This is a learning / portfolio project, not a production chat
 service: traffic is unencrypted and there is no authentication
@@ -26,13 +28,21 @@ local network only.
 """
 
 import argparse
+import queue
 import re
 import socket
 import threading
+import time
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 65432
 LOBBY = "lobby"
+
+# How many messages may sit unsent in one client's writer queue
+# before the server gives up on that client and disconnects it.
+# A client that stops reading fills this quickly; a client on a
+# slow-but-working connection never gets near it.
+MAX_PENDING_MESSAGES = 100
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
 ROOM_RE = re.compile(r"^[A-Za-z0-9_-]{1,30}$")
@@ -51,8 +61,85 @@ HELP_LINES = [
 ]
 
 
+class _ClientWriter:
+    """One writer thread per connection.
+
+    The thread that handles a client (reading its lines, running its
+    commands, broadcasting its messages) never writes to a socket
+    directly: it only enqueues messages here, and this thread does
+    the blocking sendall() calls. A client that stops reading can
+    therefore block only its own writer thread — never the sender's
+    handler thread, and never anyone else's messages. Because each
+    socket is written by exactly one thread, messages from different
+    senders also cannot interleave on the wire.
+
+    The queue is bounded: if a client falls more than
+    MAX_PENDING_MESSAGES behind, enqueueing fails and the caller
+    drops the client instead of letting the queue grow without
+    bound. That is the backpressure — a client that never reads gets
+    disconnected, and the rest of the room keeps chatting.
+    """
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._queue = queue.Queue(maxsize=MAX_PENDING_MESSAGES)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def send(self, message):
+        """Enqueue one message. Returns False if the queue is full."""
+        try:
+            self._queue.put_nowait(message)
+            return True
+        except queue.Full:
+            return False
+
+    def flush(self, timeout=2.0):
+        """Wait until everything queued has been sent, or the timeout
+        passes. Lets a disconnecting client still receive its last
+        messages (notably the "Goodbye!" reply to /quit) before its
+        socket is closed. Returns False if the writer died or the
+        timeout passed with messages still unsent."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._queue.unfinished_tasks == 0:
+                return True
+            if not self._thread.is_alive():
+                return False
+            time.sleep(0.01)
+        return False
+
+    def stop(self):
+        """Ask the writer thread to exit once the queue drains."""
+        self._stop.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _run(self):
+        while True:
+            try:
+                message = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            try:
+                if message is None:
+                    return
+                for line in message.split("\n"):
+                    self._conn.sendall((line + "\n").encode("utf-8"))
+            except OSError:
+                return
+            finally:
+                self._queue.task_done()
+
+
 class ChatServer:
-    """A TCP chat server. One thread per client, one lock for shared state."""
+    """A TCP chat server. One reader thread and one writer thread per
+    client, one lock for shared state."""
 
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT):
         self.host = host
@@ -60,11 +147,13 @@ class ChatServer:
         self._sock = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        # One lock for every outbound write: two threads calling
-        # sendall() on the same socket at once can interleave bytes
-        # mid-message, so a receiver sees fused lines and loses the
-        # line framing. Serializing all sends keeps every line intact.
-        self._send_lock = threading.Lock()
+        # conn -> _ClientWriter for that connection. Every outbound
+        # write goes through the connection's writer thread (see
+        # _ClientWriter): the handler threads only enqueue, so a
+        # client that stops reading blocks only its own writer
+        # thread and is dropped once its queue fills, instead of
+        # freezing the sender's handler thread.
+        self._writers = {}
         # username -> {"conn": socket, "room": str}
         self._clients = {}
         # room name -> set of usernames
@@ -110,15 +199,25 @@ class ChatServer:
                 pass
         with self._lock:
             conns = [info["conn"] for info in self._clients.values()]
+            writers = list(self._writers.values())
+        for writer in writers:
+            writer.stop()
         for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._close_conn(conn)
+
+    @staticmethod
+    def _close_conn(conn):
+        """Shut a socket down and close it. The shutdown aborts a
+        send blocked in the connection's writer thread, so closing
+        never waits on a client that stopped reading."""
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     # -- accepting clients ----------------------------------------------
 
@@ -138,6 +237,9 @@ class ChatServer:
     def _handle_client(self, conn):
         username = None
         reader = None
+        writer = _ClientWriter(conn)
+        with self._lock:
+            self._writers[conn] = writer
         try:
             reader = conn.makefile("r", encoding="utf-8", errors="replace")
             username = self._handshake(conn, reader)
@@ -175,15 +277,21 @@ class ChatServer:
         finally:
             if username is not None:
                 self._unregister(username)
+            # Let the writer finish sending anything already queued
+            # (notably the "Goodbye!" reply to /quit) before the
+            # socket is closed — closing first would lose it. A
+            # client that never reads makes this wait the full
+            # timeout, but that only delays its own disconnect.
+            writer.flush(timeout=2.0)
+            writer.stop()
+            with self._lock:
+                self._writers.pop(conn, None)
             if reader is not None:
                 try:
                     reader.close()
                 except OSError:
                     pass
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._close_conn(conn)
 
     # -- handshake and registration --------------------------------------
 
@@ -416,38 +524,51 @@ class ChatServer:
     # -- sending ----------------------------------------------------------
 
     def _send(self, username, message):
-        """Send a message to one user. Silently drops it if they are gone."""
+        """Send a message to one user. A client that is too slow to
+        read is disconnected instead of blocking the sender."""
         with self._lock:
             info = self._clients.get(username)
             if info is None:
                 return
             conn = info["conn"]
-        try:
-            self._send_raw(conn, message)
-        except OSError:
-            pass
+        if not self._send_raw(conn, message):
+            self._drop_slow_client(username, conn)
 
     def _broadcast(self, room, message, exclude=None):
-        """Send a message to everyone in a room. Failures are ignored —
+        """Send a message to everyone in a room. A client that is too
+        slow to read is disconnected instead of stalling the sender;
         a dead client's own handler thread removes it on disconnect."""
         with self._lock:
             recipients = [
-                self._clients[name]["conn"]
+                (name, self._clients[name]["conn"])
                 for name in self._rooms.get(room, set())
                 if name != exclude and name in self._clients
             ]
-        for conn in recipients:
-            try:
-                self._send_raw(conn, message)
-            except OSError:
-                pass
+        for name, conn in recipients:
+            if not self._send_raw(conn, message):
+                self._drop_slow_client(name, conn)
+
+    def _drop_slow_client(self, username, conn):
+        """Disconnect a client that stopped reading: shutting the
+        socket down aborts its writer thread's blocked send, and its
+        own handler thread then sees the disconnect and unregisters
+        it. Safe to call for a client that is already gone."""
+        self._close_conn(conn)
 
     def _send_raw(self, conn, message):
-        """Write one message to a socket, serialized with every other
-        outbound write (see _send_lock)."""
-        with self._send_lock:
-            for line in message.split("\n"):
-                conn.sendall((line + "\n").encode("utf-8"))
+        """Enqueue one message on the connection's writer thread.
+
+        Returns True if the message was queued. Returns False if the
+        client is not reading (its queue is full) or has no writer
+        (a connection that was never registered, e.g. a stale entry).
+        The caller should drop a client that returns False rather
+        than block on its socket — one slow reader must never freeze
+        the sender's handler thread or anyone else's messages."""
+        with self._lock:
+            writer = self._writers.get(conn)
+        if writer is None:
+            return False
+        return writer.send(message)
 
 
 def main():

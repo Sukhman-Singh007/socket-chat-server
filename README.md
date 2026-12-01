@@ -46,9 +46,17 @@ current room, including yourself.
 
 ## How it works
 
-- **One thread per client.** The server accepts connections in a
-  loop and hands each one to its own thread, so a slow or idle
-  client never blocks anyone else.
+- **One reader thread per client, plus a writer thread each.** The
+  server accepts connections in a loop and hands each one to its own
+  reader thread, so clients are handled independently. Each
+  connection also gets a writer thread that does the actual sending:
+  a handler thread only queues messages for a client, so a client
+  that stops reading can block only its own writer thread — never
+  the sender, and never anyone else's messages. If a client falls
+  more than 100 messages behind, the server disconnects it instead
+  of letting the queue grow without bound. Because each socket is
+  written by exactly one thread, messages from different senders
+  cannot interleave on the wire either.
 - **Line protocol.** Everything is plain text, one line per
   message. The server asks for a username first (`USERNAME:`),
   then the client sends lines and the server sends lines back.
@@ -57,8 +65,8 @@ current room, including yourself.
 - **Shared state, one lock.** The list of connected users and the
   rooms they are in live in two dictionaries guarded by a single
   `threading.Lock`. Broadcasts snapshot the recipient list under
-  the lock, then send outside it, so a slow socket cannot stall
-  the whole server.
+  the lock, then queue the message outside it, so a slow socket
+  cannot stall the whole server.
 - **Rooms and DMs.** Every user starts in `#lobby`. `/join`
   creates a room on demand and removes it when it empties.
   `/msg` looks the target up by username and delivers only to
@@ -75,7 +83,9 @@ python -m unittest test_chat -v
 
 It covers room broadcast, room isolation, private messages, action
 messages, duplicate usernames, room/user listings, leave
-notifications, nickname changes, and unknown commands.
+notifications, nickname changes, unknown commands, concurrent
+broadcasts not interleaving, and a slow reader not freezing the
+rest of the room.
 
 ## Project structure
 
