@@ -259,8 +259,16 @@ class ChatServer:
                     # A line of only spaces is not a message — don't
                     # broadcast "alice:    " to the whole room.
                     continue
-                if text.startswith("/"):
-                    keep_going, username = self._handle_command(username, text)
+                if text.lstrip().startswith("/"):
+                    # Leading spaces don't make it chat: "  /help" is
+                    # a command just as "/help" is. The client already
+                    # treats a stripped "/quit" as quit, so the server
+                    # must agree — otherwise the client waits for a
+                    # "Goodbye!" the server never sends. A normal
+                    # message keeps its leading spaces (see below).
+                    keep_going, username = self._handle_command(
+                        username, text.lstrip()
+                    )
                     if not keep_going:
                         break
                 else:

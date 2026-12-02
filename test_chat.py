@@ -168,6 +168,41 @@ class ChatServerTestCase(unittest.TestCase):
         alice.send("still here")
         bob.expect("alice: still here")
 
+    def test_command_with_leading_spaces_is_a_command(self):
+        # "  /help" used to be broadcast as chat ("alice:   /help")
+        # instead of running the command — and "  /quit" made the
+        # real client exit without ever seeing "Goodbye!", since the
+        # client treats a stripped "/quit" as quit but the server
+        # never answered it.
+        alice = self.connect("alice")
+        bob = self.connect("bob")
+        alice.drain()
+        bob.drain()
+        alice.send("  /help")
+        alice.expect("Commands:")
+        bob.expect_nothing()
+        # A normal message with leading spaces is still chat, and
+        # keeps its spaces.
+        alice.drain()
+        bob.drain()
+        alice.send("  hello there")
+        bob.expect("alice:   hello there")
+
+    def test_client_shows_goodbye_on_quit_with_leading_spaces(self):
+        # Same disagreement as above, from the real client's side:
+        # typing "  /quit" exits the client, so the server must
+        # answer it with "Goodbye!" like a plain "/quit".
+        client_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "client.py"
+        )
+        proc = subprocess.run(
+            [sys.executable, client_path, "--port", str(self.port)],
+            input="alice\n  /quit\n",
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Goodbye!", proc.stdout)
+
     def test_room_isolation(self):
         alice = self.connect("alice")
         bob = self.connect("bob")
