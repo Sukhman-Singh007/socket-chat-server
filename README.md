@@ -67,6 +67,12 @@ current room, including yourself.
   `threading.Lock`. Broadcasts snapshot the recipient list under
   the lock, then queue the message outside it, so a slow socket
   cannot stall the whole server.
+- **Stopping and restarting.** `stop()` disconnects every client,
+  including one still picking a username — a client mid-handshake
+  cannot finish joining a stopped server. `start()` can then be
+  called again on the same server object: it clears the stop flag,
+  resets the (now empty) user and room state, and binds a fresh
+  listening socket, so previously used usernames are free again.
 - **Rooms and DMs.** Every user starts in `#lobby`. `/join`
   creates a room on demand and removes it when it empties.
   `/msg` looks the target up by username and delivers only to
@@ -84,8 +90,10 @@ python -m unittest test_chat -v
 It covers room broadcast, room isolation, private messages, action
 messages, duplicate usernames, room/user listings, leave
 notifications, nickname changes, unknown commands, concurrent
-broadcasts not interleaving, and a slow reader not freezing the
-rest of the room.
+broadcasts not interleaving, a slow reader not freezing the
+rest of the room, and stopping/restarting the server (a client
+mid-handshake is disconnected by stop, and start works again
+after stop).
 
 ## Project structure
 
@@ -108,3 +116,5 @@ README.md      This file.
   prints above your half-typed line. A curses-style UI would fix
   that; it is out of scope here.
 - Python 3.8 or newer. No third-party packages needed.
+- Development was AI-assisted (Muse); all changes are covered
+  by the integration tests above.

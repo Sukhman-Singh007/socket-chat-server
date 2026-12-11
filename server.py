@@ -163,7 +163,19 @@ class ChatServer:
     # -- lifecycle -----------------------------------------------------
 
     def start(self):
-        """Bind, listen, and start accepting clients in a background thread."""
+        """Bind, listen, and start accepting clients in a background thread.
+
+        Safe to call again after stop(): the stop flag is cleared and
+        the client/room state is reset (everyone was disconnected by
+        stop(), so the old usernames and rooms are gone), so the
+        restarted server accepts new clients and previously used
+        usernames are free again.
+        """
+        self._stop.clear()
+        with self._lock:
+            self._clients = {}
+            self._rooms = {LOBBY: set()}
+            self._writers = {}
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((self.host, self.port))
@@ -197,13 +209,25 @@ class ChatServer:
                 self._sock.close()
             except OSError:
                 pass
+        # Disconnect EVERY connection, not just registered users: a
+        # client still in the username handshake has a writer but no
+        # entry in _clients, so closing only _clients left it
+        # connected — it could then finish the handshake and join a
+        # stopped server. Every connection has a writer, so the
+        # writers dict is the complete list.
         with self._lock:
-            conns = [info["conn"] for info in self._clients.values()]
             writers = list(self._writers.values())
+            conns = list(self._writers.keys())
         for writer in writers:
             writer.stop()
         for conn in conns:
             self._close_conn(conn)
+        # Let the accept loop exit (its socket is closed) before a
+        # later start() binds a new one, so the old thread can never
+        # accept on the new socket.
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=2.0)
+            self._accept_thread = None
 
     @staticmethod
     def _close_conn(conn):
@@ -222,9 +246,14 @@ class ChatServer:
     # -- accepting clients ----------------------------------------------
 
     def _accept_loop(self):
+        # Capture the listening socket: after stop() closes it, this
+        # thread must not re-read self._sock and start accepting on
+        # a socket a later start() bound — that would leave two
+        # accept loops racing on the new socket.
+        sock = self._sock
         while not self._stop.is_set():
             try:
-                conn, _addr = self._sock.accept()
+                conn, _addr = sock.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -284,7 +313,7 @@ class ChatServer:
             pass
         finally:
             if username is not None:
-                self._unregister(username)
+                self._unregister(username, conn)
             # Let the writer finish sending anything already queued
             # (notably the "Goodbye!" reply to /quit) before the
             # socket is closed — closing first would lose it. A
@@ -329,6 +358,13 @@ class ChatServer:
             # "alice" must not both be online, because /msg resolves
             # its target case-insensitively and would be ambiguous.
             with self._lock:
+                if self._stop.is_set():
+                    # The server stopped while this client was still
+                    # choosing a name (stop() already closed its
+                    # socket; this line may already have been read).
+                    # Refuse the registration so nobody can join a
+                    # stopped server.
+                    return None
                 if any(
                     taken_name.lower() == name.lower()
                     for taken_name in self._clients
@@ -343,12 +379,22 @@ class ChatServer:
                 continue
             return name
 
-    def _unregister(self, username):
-        """Remove a user and tell their room they left. Safe to call twice."""
+    def _unregister(self, username, conn=None):
+        """Remove a user and tell their room they left. Safe to call twice.
+
+        When conn is given, only remove the entry if it still belongs
+        to that connection: after a restart, a new client may already
+        have re-registered the same username while this connection's
+        handler thread was still cleaning up, and removing the new
+        user's entry would silently disconnect them.
+        """
         with self._lock:
-            info = self._clients.pop(username, None)
+            info = self._clients.get(username)
             if info is None:
                 return
+            if conn is not None and info["conn"] is not conn:
+                return
+            info = self._clients.pop(username)
             room = info["room"]
             members = self._rooms.get(room)
             if members is not None:

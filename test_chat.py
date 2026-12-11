@@ -595,5 +595,53 @@ class ChatServerTestCase(unittest.TestCase):
                 t.join(timeout=2)
 
 
+    def test_stop_disconnects_client_in_handshake(self):
+        # stop() used to disconnect only registered users: a client
+        # still picking a username has a writer but no entry in
+        # _clients, so its socket stayed open — and it could then
+        # finish the handshake and join a stopped server.
+        ghost = TestClient(self.port)
+        try:
+            first = ghost.readline()
+            self.assertTrue(first.startswith("USERNAME:"), first)
+            self.server.stop()
+            # A username sent after the stop must not register.
+            try:
+                ghost.send("ghost")
+            except OSError:
+                pass
+            time.sleep(0.2)
+            with self.server._lock:
+                self.assertNotIn("ghost", self.server._clients)
+            # ... and the connection itself must be closed.
+            with self.assertRaises(ConnectionError):
+                ghost.readline()
+        finally:
+            ghost.sock.close()
+
+    def test_server_restarts_after_stop(self):
+        # start() after stop() used to do nothing: the _stop event
+        # was never cleared, so the new accept loop exited at once
+        # and nobody was served.
+        alice = self.connect("alice")
+        alice.send("hello")
+        alice.expect("alice: hello")
+        self.server.stop()
+        # The stopped server disconnects its clients.
+        with self.assertRaises(ConnectionError):
+            alice.readline()
+        self.server.start()
+        self.port = self.server.port
+        bob = self.connect("bob")
+        bob.send("hi")
+        bob.expect("bob: hi")
+        # A username used before the restart is free again: login
+        # returns the WELCOME line (it raises on an ERROR reply).
+        alice_again = TestClient(self.port)
+        self.clients.append(alice_again)
+        welcome = alice_again.login("alice")
+        self.assertIn("WELCOME alice", welcome)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
